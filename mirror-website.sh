@@ -1,7 +1,8 @@
 #!/bin/bash
 
-# Website Mirror Script
+# Website Mirror Script - Enhanced Version
 # Usage: ./mirror-website.sh [OPTIONS] <URL> [output-directory]
+# Improved to handle CSS paths, fonts, and local asset rewriting
 
 set -e
 
@@ -88,13 +89,13 @@ echo -e "${GREEN}✓ HTML downloaded ($(wc -c < index.html) bytes)${NC}"
 cp index.html index.html.backup
 
 # Extract domain from HTML to handle CDN URLs
-CDN_DOMAINS=$(grep -oE 'https://[^/"]+' index.html | sort -u | grep -v "^$URL" | head -20)
+CDN_DOMAINS=$(grep -oE 'https://[^/"]+' index.html | sort -u | grep -v "$DOMAIN" | head -20)
 
 echo -e "${YELLOW}Downloading JavaScript files...${NC}"
-# Match both standard and lazy-loaded JS (defer, async, preload) with single or double quotes
+# Match JS with various quote styles and formats
 { grep -oE '(href|src)="https://[^"]+\.(mjs|js)[^"]*"' index.html | sed 's/(href|src)="//;s/"$//'; \
   grep -oE "(href|src)='https://[^']+\.(mjs|js)[^']*'" index.html | sed "s/(href|src)='//;s/'$//"; } | \
-    sort -u | \
+    sort -u | grep -v '^$' | \
     while read url; do
         filename=$(basename "$url" | sed 's/[?&].*$//')
         if [ ! -f "js/$filename" ]; then
@@ -104,10 +105,11 @@ echo -e "${YELLOW}Downloading JavaScript files...${NC}"
     done
 
 echo -e "${YELLOW}Downloading CSS files...${NC}"
-# Match both standard and lazy-loaded CSS with single or double quotes
+# Match CSS with various formats - improved pattern matching
 { grep -oE 'href="https://[^"]+\.css[^"]*"' index.html | sed 's/href="//;s/"$//'; \
-  grep -oE "href='https://[^']+\.css[^']*'" index.html | sed "s/href='//;s/'$//"; } | \
-    sort -u | \
+  grep -oE "href='https://[^']+\.css[^']*'" index.html | sed "s/href='//;s/'$//"; \
+  grep -oE 'href=https://[^ >]+\.css[^ >]*' index.html; } | \
+    sort -u | grep -v '^$' | \
     while read url; do
         filename=$(basename "$url" | sed 's/[?&].*$//')
         if [ ! -f "css/$filename" ]; then
@@ -117,10 +119,9 @@ echo -e "${YELLOW}Downloading CSS files...${NC}"
     done
 
 echo -e "${YELLOW}Downloading images...${NC}"
-grep -oE '(src|href)="https://[^"]+"' index.html | \
+grep -oE '(src|href)="https://[^"]+\.(png|jpg|jpeg|gif|svg|webp|ico)[^"]*"' index.html | \
     sed 's/.*"\(.*\)"/\1/' | \
-    grep -E '\.(png|jpg|jpeg|gif|svg|webp|ico)' | \
-    sort -u | \
+    sort -u | grep -v '^$' | \
     while read url; do
         clean_url=$(echo "$url" | sed 's/&amp;/\&/g')
         filename=$(basename "$clean_url" | sed 's/[?&].*$//' | head -c 100)
@@ -132,9 +133,9 @@ grep -oE '(src|href)="https://[^"]+"' index.html | \
 
 echo -e "${YELLOW}Downloading fonts...${NC}"
 grep -oE 'https://[^"]+\.(woff2|woff|ttf|otf|eot)' index.html | \
-    sort -u | \
+    sort -u | grep -v '^$' | \
     while read url; do
-        filename=$(basename "$url")
+        filename=$(basename "$url" | sed 's/[?&].*$//')
         if [ ! -f "fonts/$filename" ]; then
             echo "  → $filename"
             curl -L -s "$url" -o "fonts/$filename" 2>/dev/null || echo "    Failed"
@@ -144,9 +145,9 @@ grep -oE 'https://[^"]+\.(woff2|woff|ttf|otf|eot)' index.html | \
 if [ "$SKIP_VIDEOS" = false ]; then
     echo -e "${YELLOW}Downloading videos...${NC}"
     grep -oE 'src="https://[^"]+\.(mp4|webm|ogg)"' index.html | \
-        sed 's/src="//;s/"//' | sort -u | \
+        sed 's/src="//;s/"//' | sort -u | grep -v '^$' | \
         while read url; do
-            filename=$(basename "$url")
+            filename=$(basename "$url" | sed 's/[?&].*$//')
             if [ ! -f "videos/$filename" ]; then
                 echo "  → $filename"
                 curl -L -s "$url" -o "videos/$filename" 2>/dev/null || echo "    Failed"
@@ -158,42 +159,77 @@ fi
 
 echo -e "${YELLOW}Downloading JSON/data files...${NC}"
 grep -oE 'https://[^"]+\.json' index.html | \
-    sort -u | \
+    sort -u | grep -v '^$' | \
     while read url; do
-        filename=$(basename "$url")
+        filename=$(basename "$url" | sed 's/[?&].*$//')
         if [ ! -f "search/$filename" ]; then
             echo "  → $filename"
             curl -L -s "$url" -o "search/$filename" 2>/dev/null || echo "    Failed"
         fi
     done
 
-# Update paths in HTML
-echo -e "${YELLOW}Updating file paths...${NC}"
+# Process CSS files to rewrite internal URLs
+echo -e "${YELLOW}Processing CSS files for local paths...${NC}"
+if [ -d "css" ] && [ "$(ls -A css/ 2>/dev/null)" ]; then
+    for css_file in css/*.css; do
+        if [ -f "$css_file" ]; then
+            # Extract and download URLs from within the CSS
+            grep -oE 'https://[^)"\047]+' "$css_file" 2>/dev/null | sort -u | while read css_url; do
+                # Check if it's an image or font
+                if echo "$css_url" | grep -qE '\.(png|jpg|jpeg|gif|svg|webp|woff2|woff|ttf|otf|eot)'; then
+                    filename=$(basename "$css_url" | sed 's/[?&].*$//')
+                    if echo "$css_url" | grep -qE '\.(woff2|woff|ttf|otf|eot)'; then
+                        dir="fonts"
+                    else
+                        dir="images"
+                    fi
+                    if [ ! -f "$dir/$filename" ]; then
+                        echo "    ↳ $filename (from CSS)"
+                        curl -L -s "$css_url" -o "$dir/$filename" 2>/dev/null || true
+                    fi
+                    # Rewrite path in CSS
+                    sed -i.tmp "s|$css_url|../$dir/$filename|g" "$css_file" 2>/dev/null || \
+                        sed -i "s|$css_url|../$dir/$filename|g" "$css_file" 2>/dev/null || true
+                fi
+            done
+            rm -f "${css_file}.tmp"
+        fi
+    done
+fi
 
-# Detect primary CDN domains and create sed commands dynamically
+# Update paths in HTML
+echo -e "${YELLOW}Updating file paths in HTML...${NC}"
+
+# Replace common CDN patterns and URLs
+sed -i.backup 's|https://[^/"]*\(/sites/[^/]*/\)\([^"'\'']*\.js\)|js/\2|g' index.html 2>/dev/null || \
+    sed -i 's|https://[^/"]*\(/sites/[^/]*/\)\([^"'\'']*\.js\)|js/\2|g' index.html 2>/dev/null || true
+
+sed -i.backup 's|https://[^/"]*\(/sites/[^/]*/\)\([^"'\'']*\.css\)|css/\2|g' index.html 2>/dev/null || \
+    sed -i 's|https://[^/"]*\(/sites/[^/]*/\)\([^"'\'']*\.css\)|css/\2|g' index.html 2>/dev/null || true
+
+sed -i.backup 's|https://[^/"]*\(/images/\)\([^"'\'']*\)|images/\2|g' index.html 2>/dev/null || \
+    sed -i 's|https://[^/"]*\(/images/\)\([^"'\'']*\)|images/\2|g' index.html 2>/dev/null || true
+
+sed -i.backup 's|https://[^/"]*\(/assets/\)\([^"'\'']*\.woff2\)|fonts/\2|g' index.html 2>/dev/null || \
+    sed -i 's|https://[^/"]*\(/assets/\)\([^"'\'']*\.woff2\)|fonts/\2|g' index.html 2>/dev/null || true
+
+sed -i.backup 's|https://[^/"]*\(/assets/\)\([^"'\'']*\.mp4\)|videos/\2|g' index.html 2>/dev/null || \
+    sed -i 's|https://[^/"]*\(/assets/\)\([^"'\'']*\.mp4\)|videos/\2|g' index.html 2>/dev/null || true
+
+# Generic CDN domain replacement
 for cdn in $CDN_DOMAINS; do
-    # Extract just the domain without protocol
     cdn_clean=$(echo "$cdn" | sed 's|https://||')
 
-    # Replace CDN paths for different asset types
-    sed -i '' "s|$cdn/sites/[^/]*/\([^\"]*\.mjs\)|js/\1|g" index.html 2>/dev/null || \
-        sed -i "s|$cdn/sites/[^/]*/\([^\"]*\.mjs\)|js/\1|g" index.html
+    # JS files
+    sed -i.tmp "s|$cdn/[^/]*/\([^\"']*\.js\)|js/\1|g" index.html 2>/dev/null || \
+        sed -i "s|$cdn/[^/]*/\([^\"']*\.js\)|js/\1|g" index.html 2>/dev/null || true
 
-    sed -i '' "s|$cdn/sites/[^/]*/\([^\"]*\.js\)|js/\1|g" index.html 2>/dev/null || \
-        sed -i "s|$cdn/sites/[^/]*/\([^\"]*\.js\)|js/\1|g" index.html
-
-    sed -i '' "s|$cdn/images/\([^\?\"]*\)[^\"]*|images/\1|g" index.html 2>/dev/null || \
-        sed -i "s|$cdn/images/\([^\?\"]*\)[^\"]*|images/\1|g" index.html
-
-    sed -i '' "s|$cdn/assets/\([^\"]*\.mp4\)|videos/\1|g" index.html 2>/dev/null || \
-        sed -i "s|$cdn/assets/\([^\"]*\.mp4\)|videos/\1|g" index.html
-
-    sed -i '' "s|$cdn/assets/\([^\"]*\.woff2\)|fonts/\1|g" index.html 2>/dev/null || \
-        sed -i "s|$cdn/assets/\([^\"]*\.woff2\)|fonts/\1|g" index.html
-
-    sed -i '' "s|$cdn/sites/[^/]*/\([^\"]*\.json\)|search/\1|g" index.html 2>/dev/null || \
-        sed -i "s|$cdn/sites/[^/]*/\([^\"]*\.json\)|search/\1|g" index.html
+    # CSS files
+    sed -i.tmp "s|$cdn/[^/]*/\([^\"']*\.css\)|css/\1|g" index.html 2>/dev/null || \
+        sed -i "s|$cdn/[^/]*/\([^\"']*\.css\)|css/\1|g" index.html 2>/dev/null || true
 done
+
+rm -f index.html.tmp index.html.backup
 
 # Clean up empty directories
 find . -type d -empty -delete
@@ -228,29 +264,34 @@ $OUTPUT_DIR/
 
 ## How to Use
 
-### Option 1: Open Directly
-\`\`\`bash
-open index.html
-\`\`\`
+### Option 1: Open in Browser with Local Server (Recommended)
 
-### Option 2: Use a Local Server (Recommended)
-
-**Using Python:**
+**Using Python 3:**
 \`\`\`bash
+cd $OUTPUT_DIR
 python3 -m http.server 8000
+# Then open: http://localhost:8000
 \`\`\`
 
 **Using Node.js:**
 \`\`\`bash
+cd $OUTPUT_DIR
 npx http-server -p 8000
+# Then open: http://localhost:8000
 \`\`\`
 
 **Using PHP:**
 \`\`\`bash
+cd $OUTPUT_DIR
 php -S localhost:8000
+# Then open: http://localhost:8000
 \`\`\`
 
-Then open: http://localhost:8000
+### Option 2: Open Index.html Directly
+\`\`\`bash
+open index.html
+\`\`\`
+(Note: Some features may not work when opening via file:// protocol)
 
 ## Downloaded Assets
 
@@ -277,11 +318,12 @@ cat >> README.md << EOF
 ## Notes
 
 - Original HTML backup: \`index.html.backup\`
-- Some external resources (like 3rd party CDNs) may still load from remote URLs
-- The site should be mostly functional offline
+- CSS files have been processed to rewrite internal asset URLs
+- The site should be fully functional offline when accessed via local server
+- Some external resources (like 3rd party APIs) may still require internet
 
 ---
-Generated by mirror-website.sh
+Generated by mirror-website.sh (Enhanced)
 EOF
 
 echo ""
